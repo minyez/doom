@@ -317,22 +317,47 @@ move point to the end of the (un)wrapped text."
 (custom-set-faces!
   '(fringe :inherit default :background unspecified))
 
-;; set custom splash image if it exists
-;(let ((img (expand-file-name "misc/splash-images/favicon.svg" doom-user-dir)))
-; (if (file-exists-p img)
-;   (setq fancy-splash-image img)))
-
 ;; dashboard configuration
 (defun my/dashboard-org-roam-node-find ()
   "Find an Org-roam node from the dashboard."
   (interactive)
   (org-roam-node-find))
 
+(defvar my/dashboard-image-height 256
+  "Display height of the dashboard image in pixels.")
+
+(defun my/dashboard-center-image (win)
+  "Center the image at point and the menu together in WIN."
+  ;; Doom counts the ASCII banner's lines even when the image hides them.
+  (let* ((height (cdr (window-text-pixel-size win (point) t)))
+         (padding (/ (- (window-body-height win t) height) 2)))
+    (with-silent-modifications
+      (delete-region (point-min) (point))
+      (when (> padding 0)
+        ;; Allow padding shorter than one line of text.
+        (insert (propertize "\n" 'display `(space :height (,padding)))
+                (propertize "\n" 'line-height t))))))
+
+(defun my/dashboard-resize (&rest _)
+  "Keep the splash image at a fixed height and center the dashboard when it fits."
+  (when-let* ((win (get-buffer-window +dashboard-name))
+              ((display-graphic-p (window-frame win))))
+    (with-current-buffer (window-buffer win)
+      (save-excursion
+        (goto-char (point-min))
+        (skip-chars-forward "\n")
+        (when-let* ((image (get-text-property (point) 'display))
+                    ((eq (car-safe image) 'image)))
+          (setf (image-property image :scale) 1.0
+                (image-property image :height) my/dashboard-image-height)
+          (when (eq (car-safe +dashboard-anchor) 'center)
+            (my/dashboard-center-image win)))))))
+
 (when (modulep! :ui dashboard)
-  ;; set custom splash image if it exists
   (let ((img (expand-file-name "misc/splash-images/favicon.svg" doom-user-dir)))
-   (if (file-exists-p img)
-     (setq fancy-splash-image img)))
+    (when (file-readable-p img)
+      (setq fancy-splash-image img)))
+  (advice-add #'+dashboard-resize-h :after #'my/dashboard-resize)
 
   ;; remove the footer, i.e. the GitHub icon
   (remove-hook '+dashboard-functions #'+dashboard-widget-footer)
@@ -1426,6 +1451,7 @@ Put the result in the kill ring and system clipboard without editing the table."
   ;; more link abbreviaiton
   (let ((link-abbrev-l `(("ytb" . "https://www.youtube.com/watch?v=%s")
                          ("bili" . "https://https://www.bilibili.com/video/%s")
+                         ("vasp" . "https://vasp.at/forum/viewtopic.php?t=%s")
                          ("mp" . "https://next-gen.materialsproject.org/materials/mp-%s")
                          ("gist" . "https://gist.github.com/%s")
                          ("isbn" . "http://books.google.com/books?vid=ISBN%s")
