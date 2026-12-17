@@ -378,6 +378,18 @@ move point to the end of the (un)wrapped text."
   (setq nerd-icons-scale-factor 1.0)
 )
 
+;; Bypass localhost port from proxy
+(after! url-vars
+  (setf (alist-get "no_proxy" url-proxy-services nil nil #'equal)
+        (rx string-start (or "localhost" "127.0.0.1") string-end)))
+
+; ;; Suppress closing confirmation for WebKit buffers.
+; ;; To only close the window and keep the buffer, use +workspace/close-window-or-workspace (SPC w c)
+; (add-hook 'xwidget-webkit-mode-hook
+;           (lambda ()
+;             (dolist (widget (get-buffer-xwidgets (current-buffer)))
+;               (set-xwidget-query-on-exit-flag widget nil))))
+
 (use-package! treemacs
   :init
   (with-eval-after-load 'winum
@@ -508,6 +520,7 @@ move point to the end of the (un)wrapped text."
   :hook
   ((org-mode . hl-todo-mode)
    (markdown-mode . hl-todo-mode)
+   (markdown-ts-mode . hl-todo-mode)
    (prog-mode . hl-todo-mode)))
 
 (use-package! svg-tag-mode
@@ -673,7 +686,7 @@ move point to the end of the (un)wrapped text."
     "Add prose word counts to mini-echo's existing layouts."
     (let* ((rule (mini-echo-normalize-rule
                   (or (mini-echo-persistent-detect) mini-echo-persistent-rule)))
-           (extra (when (memq major-mode '(markdown-mode gfm-mode org-mode))
+           (extra (when (memq major-mode '(markdown-mode markdown-ts-mode gfm-mode org-mode))
                     '("word-count"))))
       (list :long (append extra (plist-get rule :long))
             :short (append extra (plist-get rule :short)))))
@@ -942,6 +955,58 @@ Org 把闭合 `$' 及其后的空格算作 fragment 的一部分, 原探针因�
 )
 
 (use-package! command-log-mode)
+
+
+;; ================================================
+;; AI and agent
+;; 
+;; - gptel
+;; ================================================
+(after! gptel
+  ;; Keep the proxy's CONNECT status out of gptel's HTTP response parser.
+  (let ((backend (gptel-make-openai-oauth "ChatGPT-sub"
+                   :curl-args '("--suppress-connect-headers")
+                   :models '(gpt-6.2-sol gpt-6.3-astra gpt-6.1-terra gpt-6-luna
+                             gpt-6.2-astra gpt-6.1-sol gpt-6-astra gpt-6-sol
+                             gpt-5.6-luna))))
+    (setq-default gptel-backend backend
+                  gptel-model (car (gptel-backend-models backend)))))
+
+(defun my/gptel--read-chat ()
+  "Choose an open gptel chat, defaulting to the most recent one."
+  (let ((chats (cl-loop for buf in (buffer-list)
+                        when (with-current-buffer buf
+                               (and (bound-and-true-p gptel-mode)
+                                    (not (string-prefix-p " " (buffer-name)))))
+                        collect (buffer-name buf))))
+    (unless chats
+      (user-error "No open gptel chat. Start one with SPC o l q"))
+    (or (get-buffer (completing-read "Append to chat: " chats nil t nil nil (car chats)))
+        (user-error "The selected chat has been closed"))))
+
+(defun my/gptel-ask-selection (&optional append-to-chat)
+  "Prepare the selected text for a question without sending it.
+Start a fresh chat unless APPEND-TO-CHAT is non-nil."
+  (interactive)
+  (unless (use-region-p)
+    (user-error "Select some text first"))
+  (let ((text (buffer-substring-no-properties (region-beginning) (region-end))))
+    (pop-to-buffer (if append-to-chat
+                       (my/gptel--read-chat)
+                     (gptel (generate-new-buffer-name "*Ask*") nil "")))
+    (goto-char (point-max))
+    (unless (bolp) (insert "\n"))
+    (insert text "\n\n")
+    (evil-insert-state)))
+
+(defun my/gptel-append-selection ()
+  "Append the selected text to an existing gptel chat without sending it."
+  (interactive)
+  (my/gptel-ask-selection t))
+
+(map! :leader
+      :desc "Ask about selection"    "o l q" #'my/gptel-ask-selection
+      :desc "Append to gptel chat"   "o l Q" #'my/gptel-append-selection)
 
 
 ;; ================================================
@@ -1289,6 +1354,15 @@ If called with a prefix argument, use that number of spaces for each tab."
         ("s-u" . (lambda () "toggle current word/region underline" (interactive) (my/toggle-wrap-at-point-or-region "_" "_")))
       )
   :config
+  ;; Loading TRAMP on the first remote file link can overwrite the match
+  ;; that Font Lock still needs after `org-activate-links' returns.
+  (defun my/org-file-link-face (face-fn path)
+    (save-match-data (funcall face-fn path)))
+  (let ((face-fn (org-link-get-parameter "file" :face)))
+    (when (functionp face-fn)
+      (add-function :around (var face-fn) #'my/org-file-link-face)
+      (org-link-set-parameters "file" :face face-fn)))
+
   (org-link-set-parameters
    "zotero" :follow
    (lambda (path arg) (browse-url (concat "zotero:" path) arg)))
@@ -1613,6 +1687,7 @@ Put the result in the kill ring and system clipboard without editing the table."
 (use-package! org-typora-math
   :commands
   (org-typora-math-mode
+   org-typora-math-md-mode
    org-typora-math-refresh
    org-typora-math-show-log)
   :hook
@@ -2478,6 +2553,118 @@ Caveats:
   )
 
 ;; ================================================
+;; Markdown support
+;;
+;; - footnotes
+;; - CDLaTeX math symbols
+;; ================================================
+
+(defun my/markdown-ts-footnote-definition-p (beg end)
+  "Return non-nil if the label from BEG to END starts a footnote definition."
+  (and (eq (char-after end) ?:)
+       (save-excursion
+         (goto-char beg)
+         (looking-back "^ \\{0,3\\}" (line-beginning-position)))))
+
+(defun my/markdown-ts-follow-footnote (button)
+  "Jump between a footnote reference and its definition in this buffer."
+  (let* ((label (button-label button))
+         (from (button-start button))
+         (back (my/markdown-ts-footnote-definition-p from (button-end button)))
+         (case-fold-search nil)
+         (targets
+          (save-excursion
+            (goto-char (point-min))
+            (cl-loop while (search-forward label nil t)
+                     for beg = (match-beginning 0)
+                     for def = (my/markdown-ts-footnote-definition-p beg (point))
+                     ;; Check for a real button even on lines not yet displayed.
+                     do (font-lock-ensure (line-beginning-position) (line-end-position))
+                     when (and (not (eq back def))
+                               (eq (get-text-property beg 'action)
+                                   #'my/markdown-ts-follow-footnote))
+                     collect beg)))
+         ;; Return to the original reference when several share the label.
+         (target (if (memq (mark t) targets) (mark t) (car targets))))
+    (unless target
+      (user-error "No matching %s for %s" (if back "reference" "definition") label))
+    (push-mark from t)
+    (goto-char target)))
+
+(defun my-markdown-ts-footnote-button (node _override start end &rest _)
+  "Make each footnote label in NODE clickable."
+  ;; Adjacent references like [^1][^2] form a single full_reference_link.
+  (let ((beg (treesit-node-start node))
+        (limit (treesit-node-end node)))
+    (when (and (<= start beg) (<= limit end)
+               (string-match-p (rx bos (+ "[^" (+ (not (any "[] \t\n"))) "]") eos)
+                               (treesit-node-text node t)))
+      (save-excursion
+        (goto-char beg)
+        (while (search-forward "]" limit t)
+          (make-text-button beg (point)
+                            'action #'my/markdown-ts-follow-footnote
+                            'help-echo "Jump between footnote and reference")
+          (setq beg (point)))))))
+
+(defun my/markdown-ts-enable-footnotes ()
+  "Replace the default file links on footnote labels with local jumps."
+  (treesit-add-font-lock-rules
+   (treesit-font-lock-rules
+    :language 'markdown-inline :feature 'paragraph-inline
+    '([(shortcut_link) (full_reference_link)] @my-markdown-ts-footnote-button)
+    :language 'markdown :feature 'paragraph
+    '((link_reference_definition (link_label) @my-markdown-ts-footnote-button)))))
+
+(add-hook 'markdown-ts-mode-hook #'my/markdown-ts-enable-footnotes)
+
+(defun my/markdown-dollar-math-p ()
+  "Return non-nil between paired Markdown math delimiters, even in empty math."
+  (save-excursion
+    (save-match-data
+      (let* ((pos (point))
+             (boundary (rx "\n" (* blank) "\n"))
+             (end (save-excursion (re-search-forward boundary nil 'move) (point)))
+             open)
+        (re-search-backward boundary nil 'move)
+        (if (derived-mode-p 'markdown-ts-mode)
+            (let ((treesit-auto-install-grammar nil))
+              (treesit-update-ranges (point) end))
+          (syntax-propertize end))
+        ;; Stop at point so an empty $|$ is read as two separate delimiters.
+        (while (re-search-forward (rx (or "\\\\" "\\$" (group (or "$$" "$")))) pos t)
+          (when-let* ((delim (match-string-no-properties 1))
+                      ((not (markdown-math-labels--literal-p (match-beginning 1)))))
+            (cond ((equal delim "$$")
+                   (setq open (unless (equal open "$$") delim)))
+                  ((not (equal open "$$"))
+                   ;; A space before $ can start a new formula after a price.
+                   (setq open (and (not (looking-at-p (rx space)))
+                                   (or (not open)
+                                       (memq (char-before (match-beginning 1)) '(?\s ?\t ?\n)))
+                                   "$"))))))
+        (goto-char pos)
+        (and open
+             (re-search-forward (rx point (* (or (not (any "$\\`")) (seq "\\" nonl)))
+                                    (group (or "$$" "$"))) end t)
+             (equal open (match-string 1))
+             (or (equal open "$$") (not (looking-at-p (rx digit))))
+             (not (markdown-math-labels--literal-p pos))
+             (not (markdown-math-labels--literal-p (match-beginning 1))))))))
+
+(defun my/markdown-cdlatex-symbol ()
+  "Read a CDLaTeX symbol without adding another pair of delimiters."
+  (interactive)
+  (require 'texmathp)
+  (require 'cdlatex)
+  ;; TeX's own math check also counts dollar signs in Markdown code.
+  (cl-letf (((symbol-function 'cdlatex-ensure-math) #'ignore))
+    (cdlatex-math-symbol)))
+
+(map! :map (markdown-mode-map gfm-mode-map markdown-ts-mode-map)
+      :i "`" (cmds! (my/markdown-dollar-math-p) #'my/markdown-cdlatex-symbol))
+
+;; ================================================
 ;; PDF tools configuration
 ;;
 ;; - pdf-view
@@ -2549,6 +2736,18 @@ Caveats:
       (magit-display-buffer-traditional buffer)))
 
   (setq magit-display-buffer-function #'my/magit-display-buffer)
+
+  (magit-add-section-hook 'magit-status-sections-hook
+                          #'magit-insert-worktrees
+                          #'magit-insert-status-headers t)
+
+  (defun my/magit-read-worktree-directory (prompt branch)
+    "Default to .worktrees/BRANCH under the main worktree."
+    (let ((main (caar (magit-list-worktrees))))
+      (read-directory-name prompt (file-name-as-directory main) nil nil
+                           (file-name-as-directory (concat ".worktrees/" branch)))))
+
+  (setq magit-read-worktree-directory-function #'my/magit-read-worktree-directory)
 )
 
 ;; do not ask confirm for stage/revert
@@ -2594,5 +2793,30 @@ Caveats:
 ;; Local packages
 ;;
 ;; - qe-modes
+;; - markdown-math-labels: math labels audit in markdown
 ;; ================================================
 (use-package! qe-modes)
+
+;; Minor mode to provide math labels for completion and reference framework in markdown
+(use-package! markdown-math-labels
+  ;; gfm-mode also runs markdown-mode-hook.
+  :hook
+  ((markdown-mode . markdown-math-labels-mode)
+   (markdown-ts-mode . markdown-math-labels-mode))
+  :config
+  ;; Doom normally tries a dictionary first in text buffers.
+  (when (modulep! :tools lookup)
+    (defun my/markdown-math-definition (id)
+      (when (markdown-math-labels-xref-backend)
+        (+lookup-xref-definitions-backend-fn id)))
+
+    (defun my/markdown-math-references (id)
+      (when (markdown-math-labels-xref-backend)
+        (or (+lookup-xref-references-backend-fn id)
+            (progn
+              (message "No equation references to %s in this buffer" id)
+              'deferred))))
+
+    (set-lookup-handlers! 'markdown-math-labels-mode
+      :definition #'my/markdown-math-definition
+      :references #'my/markdown-math-references)))

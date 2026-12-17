@@ -81,6 +81,10 @@
 (package! qe-mode
   :recipe (:local-repo "lisp/qe-modes"))
 
+(package! markdown-math-labels
+  :recipe (:local-repo "lisp"
+           :files ("markdown-math-labels.el")))
+
 (package! org-bar
   :recipe (:host github :repo "tonyaldon/org-bars"))
 
