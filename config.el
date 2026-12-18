@@ -1323,7 +1323,8 @@ If called with a prefix argument, use that number of spaces for each tab."
   :init
   (setq org-directory my/org-dir)
   (setq org-fold-core-style 'overlays
-        org-fold-catch-invisible-edits 'show)
+        org-fold-catch-invisible-edits 'show
+        org-cycle-include-plain-lists 'integrate)
   :hook
   ((org-mode . org-indent-mode)
    (org-mode . visual-line-mode)
